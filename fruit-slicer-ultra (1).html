@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fruit Slicer Ultra - Hand Tracking Game</title>
+<style>
+  :root { --bg:#14101c; --fg:#f1ecff; --accent:#ff4d8d; --panel:#231c33; }
+  html, body { margin:0; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,Segoe UI,sans-serif; }
+  body { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:10px; box-sizing:border-box; }
+  #stage { position:relative; width:100%; max-width:1280px; }
+  canvas#c { width:100%; height:auto; display:block; background:#000; border-radius:12px; touch-action:none; }
+  video { display:none; }
+  #stage:fullscreen { max-width:none; display:flex; align-items:center; justify-content:center; background:#000; }
+  #stage:fullscreen canvas { width:auto; max-width:100vw; max-height:100vh; border-radius:0; }
+  #overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:rgba(20,16,28,.94); border-radius:12px; text-align:center; padding:20px; }
+  #overlay h1 { margin:0; font-size:clamp(1.5rem,4.5vw,2.6rem); color:var(--accent); }
+  #overlay p { margin:0; max-width:580px; line-height:1.5; opacity:.9; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; justify-content:center; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:10px; padding:10px 20px; font-size:1rem; cursor:pointer; }
+  button.alt { background:#3a3150; }
+  button:hover { filter:brightness(1.12); }
+  #err { color:#ff8a8a; min-height:1.2em; max-width:580px; }
+  #controls { width:100%; max-width:1280px; display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; justify-content:center; background:var(--panel); border-radius:12px; padding:10px 14px; box-sizing:border-box; font-size:.92rem; }
+  #controls label, #controls .grp { display:flex; align-items:center; gap:6px; }
+  #controls button { padding:7px 14px; font-size:.95rem; }
+  #controls button.sq { padding:5px 11px; }
+  select { background:#3a3150; color:var(--fg); border:0; border-radius:8px; padding:6px 8px; }
+  input[type=range] { accent-color:var(--accent); width:140px; }
+  .help { font-size:.85rem; opacity:.75; text-align:center; max-width:1280px; line-height:1.5; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" width="1280" height="720"></canvas>
+  <video id="v" playsinline muted></video>
+  <div id="overlay">
+    <h1>🍉 Fruit Slicer Ultra</h1>
+    <p>Point your finger at the screen and swipe through the falling fruit. Avoid bombs, grab power-ups. Your camera stays in your browser and nothing is uploaded.</p>
+    <div class="row">
+      <button id="start">Start camera</button>
+      <button id="mouse" class="alt">Play with mouse / touch</button>
+    </div>
+    <div id="err"></div>
+  </div>
+</div>
+
+<div id="controls">
+  <button id="bPause">⏸ Pause</button>
+  <button id="bRestart" class="alt">🔄 Restart</button>
+  <span class="grp">Fruit speed
+    <button id="sMinus" class="alt sq">−</button>
+    <input type="range" id="speed" min="0.5" max="2.5" step="0.1" value="1">
+    <button id="sPlus" class="alt sq">+</button>
+    <b id="sVal">1.0x</b>
+  </span>
+  <label>Mode <select id="mode"><option value="classic">Classic</option><option value="time">Time Attack</option></select></label>
+  <label>Difficulty
+    <select id="diff"><option value="easy">Easy</option><option value="normal" selected>Normal</option><option value="hard">Hard</option></select>
+  </label>
+  <label>Pointer
+    <select id="ptr"><option value="tip">Index fingertip</option><option value="palm">Palm centre</option></select>
+  </label>
+  <label>Tracking
+    <select id="qual"><option value="1">Accurate</option><option value="0">Fast</option></select>
+  </label>
+  <label><input type="checkbox" id="skel" checked> Hand skeleton</label>
+  <label><input type="checkbox" id="snd" checked> Sound</label>
+  <label><input type="checkbox" id="mus" checked> Music</label>
+  <label>Volume <input type="range" id="vol" min="0" max="1" step="0.05" value="0.6"></label>
+  <button id="bFull" class="alt">⛶ Fullscreen</button>
+</div>
+
+<div class="help">
+  <b>No mouse needed:</b> hold your fingertip over the round buttons at the top of the screen for about 0.7 seconds to change speed, pause or restart.
+  Keys: <b>P</b> pause, <b>R</b> restart, <b>Space</b> start. Power-ups: ❄️ slow motion, ⭐ double points, 💖 extra life, 🍋 golden fruit (+50), 20 in a row = 🔥 Frenzy. Time Attack: 60 seconds, bombs cost 5 seconds.
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+(() => {
+  const W = 1280, H = 720;
+  const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+  const video = document.getElementById("v");
+  const $ = id => document.getElementById(id);
+  const EMOJI_FONT = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  const FRUITS = [
+    { e: "🍉", c: "#ff4d6d" }, { e: "🍊", c: "#ffa63d" }, { e: "🍎", c: "#ff3b3b" },
+    { e: "🍌", c: "#ffe45c" }, { e: "🍍", c: "#ffd23f" }, { e: "🥝", c: "#9be15d" },
+    { e: "🍓", c: "#ff5c7a" }, { e: "🍇", c: "#a05cff" }, { e: "🍑", c: "#ff9e7a" }
+  ];
+  const POWERUPS = [
+    { e: "❄️", c: "#8be9ff", pu: "freeze" },
+    { e: "⭐", c: "#ffe45c", pu: "double" },
+    { e: "💖", c: "#ff6fb1", pu: "heart" }
+  ];
+  const DIFFS = {
+    easy:   { lives: 5, bomb: 0.06, fall: 0.85 },
+    normal: { lives: 3, bomb: 0.10, fall: 1.0 },
+    hard:   { lives: 3, bomb: 0.16, fall: 1.2 }
+  };
+  const R = 52;
+
+  // ---------------- state ----------------
+  let state = "ready";            // ready | play | over
+  let paused = false;
+  let diffKey = "normal", diff = DIFFS.normal;
+  let speed = 1, soundOn = true, showSkel = true, pointerMode = "tip";
+  let score = 0, lives = 3, best = 0, level = 1, streak = 0, mult = 1;
+  let spawnTimer = 0, shake = 0, redFlash = 0, bombFlash = 0;
+  let freezeT = 0, doubleT = 0, frenzyT = 0, mode = "classic", timeLeft = 60;
+  let fruits = [], halves = [], particles = [], popups = [], splats = [];
+  const startFruit = { x: W / 2, y: H / 2 + 60, r: 95, e: "🍉", c: "#ff4d6d" };
+  const loadBest = () => { try { best = parseInt(localStorage.getItem("fruitUltraBest_" + mode) || "0", 10) || 0; } catch (e) { best = 0; } }; loadBest();
+
+  // pointers: 0,1 = MediaPipe hands (by handedness), 2 = mouse/touch
+  const hands = [0, 1, 2].map(() => ({ x: 0, y: 0, has: false, seen: 0, trail: [] }));
+  let segQueue = [];
+  let handSeenAt = 0, usingCamera = false, skeletons = [], skelAt = 0;
+  let handsModel = null;
+
+  // ---------------- sound engine ----------------
+  let actx = null, master = null, sfxGain = null, musicGain = null, noiseBuf = null;
+  let musicOn = true, vol = 0.6, musicTimer = null, step = 0;
+  function AC() {
+    if (!actx) {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      master = actx.createGain(); master.gain.value = vol; master.connect(actx.destination);
+      sfxGain = actx.createGain(); sfxGain.connect(master);
+      musicGain = actx.createGain(); musicGain.gain.value = 0.32; musicGain.connect(master);
+      const n = actx.sampleRate; noiseBuf = actx.createBuffer(1, n, n);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+    }
+    if (actx.state === "suspended") actx.resume();
+    return actx;
+  }
+  function tone(f, dur, type = "triangle", v = 0.08, slide = 0, when = 0, dest) {
+    if (!soundOn && !dest) return;
+    try {
+      const a = AC(), t = a.currentTime + when, o = a.createOscillator(), g = a.createGain();
+      o.type = type; o.frequency.setValueAtTime(f, t);
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + dur);
+      g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(dest || sfxGain); o.start(t); o.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+  function noise(dur, f0, f1, v = 0.15, type = "bandpass", q = 1, when = 0) {
+    if (!soundOn) return;
+    try {
+      const a = AC(), t = a.currentTime + when, s = a.createBufferSource(), fl = a.createBiquadFilter(), g = a.createGain();
+      s.buffer = noiseBuf; fl.type = type; fl.Q.value = q;
+      fl.frequency.setValueAtTime(f0, t); fl.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(fl); fl.connect(g); g.connect(sfxGain); s.start(t); s.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+  const beep = (f, d, t, v, sl) => tone(f, d, t, v, sl);
+  const sfxSlice = (k = 1) => { noise(0.14, 3500 * k, 900, 0.22, "bandpass", 1.2); noise(0.1, 1800, 500, 0.12, "lowpass", 0.7, 0.04); tone((520 + Math.random() * 180) * k, 0.1, "triangle", 0.06, 260); };
+  const sfxBomb = () => { noise(0.8, 1200, 60, 0.5, "lowpass", 0.8); tone(110, 0.6, "sawtooth", 0.2, -70); tone(55, 0.9, "sine", 0.3, -25); };
+  const sfxMiss = () => { tone(220, 0.3, "sawtooth", 0.07, -110); tone(165, 0.35, "square", 0.04, -80, 0.08); };
+  const sfxPower = () => [660, 880, 1100, 1320].forEach((f, i) => tone(f, 0.18, "sine", 0.07, 0, i * 0.07));
+  const sfxGold = () => [1047, 1319, 1568, 2093].forEach((f, i) => tone(f, 0.25, "sine", 0.08, 0, i * 0.06));
+  const sfxLevel = () => [392, 494, 587, 784].forEach((f, i) => tone(f, 0.22, "triangle", 0.09, 0, i * 0.09));
+  const sfxCombo = n => { for (let i = 0; i < Math.min(n + 2, 6); i++) tone(523 * Math.pow(1.122, i * 2), 0.14, "square", 0.045, 0, i * 0.05); };
+  function startFrenzy() { frenzyT = 7; doubleT = Math.max(doubleT, 7); popup("FRENZY! 🔥", W / 2, 210, "#ff8a3d", 64); sfxLevel(); shake = 0.25; }
+  // generative background music: pentatonic arpeggio + bass, tempo follows level
+  const SCALE = [261.6, 311.1, 349.2, 392, 466.2, 523.3, 622.3, 698.5], BASS = [65.4, 65.4, 87.3, 77.8];
+  function musicStep() {
+    if (!musicOn || !actx || actx.state !== "running") { musicTimer = setTimeout(musicStep, 300); return; }
+    const playing = state === "play" && !paused;
+    const bpm = (playing ? Math.min(150, 96 + level * 6) : 76) * (frenzyT > 0 ? 1.25 : 1);
+    const d = 60 / bpm / 2;
+    if (playing || step % 2 === 0) tone(SCALE[(step * 3 + ((step >> 3) % 3)) % SCALE.length] * (playing ? 1 : 0.5), d * 1.6, "triangle", 0.05, 0, 0, musicGain);
+    if (step % 4 === 0) tone(BASS[(step >> 2) % 4], d * 3, "sine", 0.12, 0, 0, musicGain);
+    if (playing && step % 2 === 1) tone(8000, 0.03, "square", 0.01, 0, 0, musicGain);
+    step++; musicTimer = setTimeout(musicStep, d * 1000);
+  }
+  function startMusic() { AC(); if (!musicTimer) musicStep(); }
+  $("mus").onchange = e => { musicOn = e.target.checked; };
+  $("vol").oninput = e => { vol = +e.target.value; if (master) master.gain.value = vol; };
+  $("bFull").onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else if ($("stage").requestFullscreen) $("stage").requestFullscreen(); };
+
+  // ---------------- controls ----------------
+  function setSpeed(v) {
+    speed = clamp(Math.round(v * 10) / 10, 0.5, 2.5);
+    $("speed").value = speed; $("sVal").textContent = speed.toFixed(1) + "x";
+  }
+  function setPaused(p) {
+    if (p && state !== "play") return;
+    paused = p; $("bPause").textContent = paused ? "▶ Resume" : "⏸ Pause";
+  }
+  function applyDifficulty(k) { diffKey = k; diff = DIFFS[k]; }
+  function startGame() {
+    state = "play"; paused = false; $("bPause").textContent = "⏸ Pause";
+    score = 0; lives = mode === "time" ? 99 : diff.lives; timeLeft = 60; frenzyT = 0; level = 1; streak = 0; mult = 1; spawnTimer = 0.4;
+    freezeT = 0; doubleT = 0;
+    fruits = []; halves = []; particles = []; popups = []; splats = [];
+  }
+  function endGame(bomb) {
+    state = "over"; paused = false; $("bPause").textContent = "⏸ Pause";
+    if (score > best) { best = score; try { localStorage.setItem("fruitUltraBest_" + mode, String(best)); } catch (e) {} }
+    fruits = [];
+    if (bomb) sfxBomb();
+  }
+  $("bPause").onclick = () => setPaused(!paused);
+  $("bRestart").onclick = () => startGame();
+  $("sMinus").onclick = () => setSpeed(speed - 0.1);
+  $("sPlus").onclick = () => setSpeed(speed + 0.1);
+  $("speed").oninput = e => setSpeed(parseFloat(e.target.value));
+  $("diff").onchange = e => { applyDifficulty(e.target.value); state = "ready"; paused = false; fruits = []; lives = diff.lives; };
+  $("mode").onchange = e => { mode = e.target.value; loadBest(); state = "ready"; paused = false; fruits = []; };
+  $("ptr").onchange = e => { pointerMode = e.target.value; };
+  $("qual").onchange = e => { if (handsModel) handsModel.setOptions({ modelComplexity: +e.target.value }); };
+  $("skel").onchange = e => { showSkel = e.target.checked; };
+  $("snd").onchange = e => { soundOn = e.target.checked; };
+  window.addEventListener("keydown", e => {
+    if (e.code === "Space") { e.preventDefault(); if (state !== "play") startGame(); }
+    if (e.key === "p" || e.key === "P") setPaused(!paused);
+    if (e.key === "r" || e.key === "R") startGame();
+  });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) setPaused(true); });
+
+  // On-canvas buttons (hold fingertip ~0.7s, or click)
+  const BR = 32;
+  const BTNS = [
+    { id: "slow", x: W / 2 - 165, y: 52, label: () => "−", repeat: true, act: () => setSpeed(speed - 0.2) },
+    { id: "pause", x: W / 2 - 55, y: 52, label: () => (paused ? "▶" : "⏸"), act: () => setPaused(!paused) },
+    { id: "restart", x: W / 2 + 55, y: 52, label: () => "🔄", act: () => startGame() },
+    { id: "fast", x: W / 2 + 165, y: 52, label: () => "+", repeat: true, act: () => setSpeed(speed + 0.2) }
+  ];
+  const dwell = {};
+  function updateDwell(now) {
+    for (const b of BTNS) {
+      const inside = hands.some(h => h.has && Math.hypot(h.x - b.x, h.y - b.y) < BR + 10);
+      const d = dwell[b.id] || (dwell[b.id] = { t0: 0, fired: false, prog: 0 });
+      if (!inside) { d.t0 = 0; d.fired = false; d.prog = 0; continue; }
+      if (!d.t0) d.t0 = now;
+      d.prog = clamp((now - d.t0) / 700, 0, 1);
+      if (d.prog >= 1 && !d.fired) {
+        b.act(); beep(660, 0.08, "square", 0.04);
+        if (b.repeat) { d.t0 = now; d.prog = 0; } else d.fired = true;
+      }
+    }
+  }
+
+  // ---------------- game logic ----------------
+  function spawnOne(x, vy) {
+    let f;
+    const r = Math.random();
+    if (state === "play" && level >= 2 && r < 0.07) f = POWERUPS[Math.floor(Math.random() * POWERUPS.length)];
+    else if (frenzyT <= 0 && r < 0.07 + Math.min(diff.bomb + level * 0.015, 0.26)) f = { e: "💣", c: "#888", bomb: true };
+    else if (Math.random() < 0.05) f = { e: "🍋", c: "#ffd700", gold: true };
+    else f = FRUITS[Math.floor(Math.random() * FRUITS.length)];
+    fruits.push({
+      ...f, x: x ?? 120 + Math.random() * (W - 240), y: -R - 10,
+      vx: (Math.random() - 0.5) * 140, vy: vy ?? (60 + Math.random() * 120 + level * 8),
+      rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 5, r: R
+    });
+  }
+  function spawnWave() {
+    const n = 5, gap = (W - 300) / (n - 1), vy = 120 + level * 6;
+    for (let i = 0; i < n; i++) {
+      const f = FRUITS[Math.floor(Math.random() * FRUITS.length)];
+      fruits.push({ ...f, x: 150 + i * gap, y: -R - i * 40, vx: 0, vy, rot: 0, vr: (Math.random() - 0.5) * 2, r: R });
+    }
+  }
+  function burst(x, y, color, n = 18) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * 6.28, s = 120 + Math.random() * 360;
+      particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 80, life: 0.5 + Math.random() * 0.4, max: 0.9, c: color, r: 3 + Math.random() * 5 });
+    }
+  }
+  function popup(t, x, y, color = "#fff", size = 34) { popups.push({ text: t, x, y, t: 0, color, size }); }
+  function sliceObj(f) {
+    burst(f.x, f.y, f.c, f.bomb ? 30 : 20);
+    if (!f.bomb) { splats.push({ x: f.x, y: f.y, r: 40 + Math.random() * 30, c: f.c, t: 0 }); if (splats.length > 24) splats.shift(); }
+    halves.push({ e: f.e, x: f.x, y: f.y, vx: f.vx - 140, vy: f.vy * 0.4 - 80, rot: f.rot, vr: f.vr - 2, side: -1, r: f.r });
+    halves.push({ e: f.e, x: f.x, y: f.y, vx: f.vx + 140, vy: f.vy * 0.4 - 80, rot: f.rot, vr: f.vr + 2, side: 1, r: f.r });
+  }
+  function distToSeg(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy || 1e-6;
+    const t = clamp(((px - x1) * dx + (py - y1) * dy) / l2, 0, 1);
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+  function applyPowerup(f) {
+    if (f.pu === "freeze") { freezeT = 5; popup("SLOW MOTION ❄️", f.x, f.y - 30, "#8be9ff", 38); }
+    if (f.pu === "double") { doubleT = 8; popup("DOUBLE POINTS ⭐", f.x, f.y - 30, "#ffe45c", 38); }
+    if (f.pu === "heart") { lives = Math.min(lives + 1, diff.lives + 2); popup("+1 LIFE 💖", f.x, f.y - 30, "#ff6fb1", 38); }
+    sfxPower();
+  }
+
+  function processSegments() {
+    if (paused) { segQueue = []; return; }
+    let cuts = 0, cx = 0, cy = 0;
+    for (const s of segQueue) {
+      if (state !== "play") {
+        if (distToSeg(startFruit.x, startFruit.y, s.x1, s.y1, s.x2, s.y2) < startFruit.r) {
+          sliceObj({ ...startFruit, vx: 0, vy: 0, rot: 0, vr: 0 });
+          sfxSlice(1.3);
+          startGame(); break;
+        }
+        continue;
+      }
+      for (let i = fruits.length - 1; i >= 0; i--) {
+        const f = fruits[i];
+        const hitR = f.bomb ? f.r * 0.8 + 8 : f.r * 0.9 + 14;
+        if (s.sp !== undefined && s.sp < (f.bomb ? 480 : 300)) continue;
+        if (distToSeg(f.x, f.y, s.x1, s.y1, s.x2, s.y2) < hitR) {
+          fruits.splice(i, 1); sliceObj(f);
+          if (f.bomb) { bombFlash = 1; shake = 0.5; if (mode === "time") { sfxBomb(); timeLeft -= 5; popup("-5s 💣", f.x, f.y, "#ff5c5c", 44); continue; } endGame(true); segQueue = []; return; }
+          if (f.gold) { score += 50 * mult * (doubleT > 0 ? 2 : 1); streak += 3; popup("GOLDEN +50 ✨", f.x, f.y - 30, "#ffd700", 40); sfxGold(); burst(f.x, f.y, "#ffd700", 40); continue; }
+          if (f.pu) { applyPowerup(f); continue; }
+          cuts++; cx += f.x; cy += f.y;
+          streak++; mult = Math.min(4, 1 + Math.floor(streak / 10));
+          if (streak % 20 === 0 && frenzyT <= 0) startFrenzy();
+          score += 10 * mult * (doubleT > 0 ? 2 : 1);
+          sfxSlice();
+        }
+      }
+    }
+    segQueue = [];
+    if (cuts >= 2) {
+      const bonus = cuts * 10 * mult * (doubleT > 0 ? 2 : 1); score += bonus;
+      popup(`${cuts} FRUIT COMBO! +${bonus}`, cx / cuts, cy / cuts - 40, "#ffe45c", 40);
+      sfxCombo(cuts);
+    }
+    const nl = 1 + Math.floor(score / 200);
+    if (nl > level) { level = nl; sfxLevel(); popup(`LEVEL ${level}`, W / 2, 170, "#7df9ff", 48); }
+  }
+
+  function update(dt) {
+    processSegments();
+    for (const p of popups) p.t += dt;
+    popups = popups.filter(p => p.t < 1.1);
+    shake = Math.max(0, shake - dt); redFlash = Math.max(0, redFlash - dt * 2); bombFlash = Math.max(0, bombFlash - dt * 1.5);
+    startFruit.y = H / 2 + 60 + Math.sin(performance.now() / 400) * 10;
+    if (paused) return;
+
+    if (state === "play") {
+      freezeT = Math.max(0, freezeT - dt); doubleT = Math.max(0, doubleT - dt); frenzyT = Math.max(0, frenzyT - dt);
+      if (mode === "time") { timeLeft -= dt * Math.min(speed, 1); if (timeLeft <= 0) { endGame(false); return; } }
+    }
+    const sdt = dt * speed * (freezeT > 0 ? 0.35 : 1);
+
+    if (state === "play") {
+      spawnTimer -= sdt;
+      if (spawnTimer <= 0) {
+        if (level >= 2 && Math.random() < 0.1) spawnWave();
+        else { const c = 1 + (Math.random() < 0.35 ? 1 : 0) + (Math.random() < 0.15 ? 1 : 0); for (let i = 0; i < c; i++) spawnOne(); }
+        spawnTimer = Math.max(0.5, 1.25 - level * 0.07) / diff.fall * (frenzyT > 0 ? 0.35 : 1);
+      }
+    }
+    const g = (650 + Math.min(level * 40, 400)) * diff.fall;
+    for (let i = fruits.length - 1; i >= 0; i--) {
+      const f = fruits[i];
+      f.vy += g * sdt; f.x += f.vx * sdt; f.y += f.vy * sdt; f.rot += f.vr * sdt;
+      if (f.x < f.r && f.vx < 0) f.vx *= -1;
+      if (f.x > W - f.r && f.vx > 0) f.vx *= -1;
+      if (f.y > H + f.r + 20) {
+        fruits.splice(i, 1);
+        if (!f.bomb && !f.pu && !f.gold && state === "play") {
+          lives--; streak = 0; mult = 1; redFlash = 1; sfxMiss();
+          popup("MISSED!", clamp(f.x, 80, W - 80), H - 60, "#ff5c5c", 34);
+          if (lives <= 0) endGame(false);
+        }
+      }
+    }
+    for (let i = halves.length - 1; i >= 0; i--) {
+      const h = halves[i];
+      h.vy += g * sdt; h.x += h.vx * sdt; h.y += h.vy * sdt; h.rot += h.vr * sdt;
+      if (h.y > H + 150) halves.splice(i, 1);
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.vy += 900 * sdt; p.x += p.vx * sdt; p.y += p.vy * sdt; p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+    for (const s of splats) s.t += dt;
+    splats = splats.filter(s => s.t < 3);
+  }
+
+  // ---------------- drawing ----------------
+  function text(t, x, y, size, color = "#fff", align = "center") {
+    ctx.textAlign = align; ctx.textBaseline = "middle";
+    ctx.font = `800 ${size}px system-ui, sans-serif`;
+    ctx.lineWidth = Math.max(4, size / 7); ctx.strokeStyle = "rgba(0,0,0,.85)"; ctx.lineJoin = "round";
+    ctx.strokeText(t, x, y); ctx.fillStyle = color; ctx.fillText(t, x, y);
+  }
+  function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+  function panel(x, y, w, h) { rr(x, y, w, h, 18); ctx.fillStyle = "rgba(20,16,35,.6)"; ctx.fill(); ctx.strokeStyle = "rgba(255,255,255,.18)"; ctx.lineWidth = 2; ctx.stroke(); }
+  function emoji(e, x, y, r, rot, side = 0) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+    if (side) { ctx.beginPath(); ctx.rect(side < 0 ? -r * 1.5 : 0, -r * 1.5, r * 1.5, r * 3); ctx.clip(); }
+    ctx.font = `${r * 1.9}px ${EMOJI_FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(e, 0, r * 0.06);
+    ctx.restore();
+  }
+  const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  function drawSkeletons(now) {
+    if (!showSkel || now - skelAt > 300) return;
+    ctx.save(); ctx.lineWidth = 3; ctx.strokeStyle = "rgba(125,249,255,.75)"; ctx.fillStyle = "rgba(255,255,255,.9)";
+    for (const sk of skeletons) {
+      for (const [a, b] of CONN) { ctx.beginPath(); ctx.moveTo(sk[a].x, sk[a].y); ctx.lineTo(sk[b].x, sk[b].y); ctx.stroke(); }
+      for (const p of sk) { ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, 7); ctx.fill(); }
+    }
+    ctx.restore();
+  }
+  function drawTrails(now) {
+    for (const h of hands) {
+      h.trail = h.trail.filter(p => now - p.t < 260);
+      if (h.trail.length > 1) {
+        ctx.save(); ctx.lineCap = "round"; ctx.shadowColor = "#7df9ff"; ctx.shadowBlur = 18;
+        for (let i = 1; i < h.trail.length; i++) {
+          const a = h.trail[i - 1], b = h.trail[i], k = 1 - (now - b.t) / 260;
+          ctx.strokeStyle = `rgba(190,250,255,${k})`; ctx.lineWidth = 3 + k * 12;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (h.has) {
+        ctx.beginPath(); ctx.arc(h.x, h.y, 11, 0, 7);
+        ctx.fillStyle = "#fff"; ctx.shadowColor = "#7df9ff"; ctx.shadowBlur = 20; ctx.fill(); ctx.shadowBlur = 0;
+      }
+    }
+  }
+  function drawButtons() {
+    for (const b of BTNS) {
+      const d = dwell[b.id] || { prog: 0 };
+      const disabled = b.id === "pause" && state !== "play";
+      ctx.globalAlpha = disabled ? 0.35 : 1;
+      ctx.beginPath(); ctx.arc(b.x, b.y, BR, 0, 7); ctx.fillStyle = "rgba(20,16,28,.65)"; ctx.fill();
+      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.stroke();
+      const lab = b.label();
+      if (lab.length > 1 || lab === "▶") { ctx.font = `26px ${EMOJI_FONT}`; ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(lab, b.x, b.y + 2); }
+      else text(lab, b.x, b.y + 1, 36);
+      if (d.prog > 0) { ctx.beginPath(); ctx.arc(b.x, b.y, BR + 6, -Math.PI / 2, -Math.PI / 2 + d.prog * Math.PI * 2); ctx.strokeStyle = "#7df9ff"; ctx.lineWidth = 6; ctx.stroke(); }
+      ctx.globalAlpha = 1;
+    }
+    text(`Speed ${speed.toFixed(1)}x`, W / 2, 108, 20, "#ddd");
+  }
+
+  function draw() {
+    const now = performance.now();
+    ctx.save();
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * 22 * shake, (Math.random() - 0.5) * 22 * shake);
+
+    if (usingCamera && video.readyState >= 2 && video.videoWidth) {
+      const vw = video.videoWidth, vh = video.videoHeight, sc = Math.max(W / vw, H / vh);
+      const dw = vw * sc, dh = vh * sc;
+      ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1); ctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh); ctx.restore();
+      ctx.fillStyle = "rgba(14,10,26,.32)"; ctx.fillRect(0, 0, W, H);
+    } else {
+      const gr = ctx.createLinearGradient(0, 0, 0, H);
+      gr.addColorStop(0, "#2a1a4a"); gr.addColorStop(1, "#0f0b1c");
+      ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+    }
+    const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.9);
+    vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,.55)"); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+    if (frenzyT > 0) { ctx.fillStyle = `rgba(255,120,0,${0.08 + 0.05 * Math.sin(now / 90)})`; ctx.fillRect(0, 0, W, H); }
+    for (const s of splats) { ctx.globalAlpha = 0.35 * (1 - s.t / 3); ctx.fillStyle = s.c; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 7); ctx.fill(); }
+    ctx.globalAlpha = 1;
+
+    for (const f of fruits) {
+      if (f.bomb) { ctx.shadowColor = "#ff3030"; ctx.shadowBlur = 25; }
+      else if (f.pu || f.gold) { ctx.shadowColor = f.c; ctx.shadowBlur = 30; }
+      emoji(f.e, f.x, f.y, f.r, f.rot); ctx.shadowBlur = 0;
+    }
+    for (const h of halves) emoji(h.e, h.x, h.y, h.r, h.rot, h.side);
+    for (const p of particles) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.c;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    if (state !== "play") emoji(startFruit.e, startFruit.x, startFruit.y, startFruit.r, 0);
+
+    drawSkeletons(now);
+    drawTrails(now);
+    drawButtons();
+
+    for (const p of popups) { ctx.globalAlpha = 1 - p.t / 1.1; text(p.text, p.x, p.y - p.t * 50, p.size, p.color); }
+    ctx.globalAlpha = 1;
+
+    if (state === "play") {
+      panel(16, 14, 290, 112); text(`${score}`, 32, 48, 46, "#fff", "left");
+      text(`LEVEL ${level}${mult > 1 ? "  ·  x" + mult + " streak" : ""}`, 32, 86, 20, "#7df9ff", "left");
+      const lp = (score % 200) / 200; ctx.fillStyle = "rgba(255,255,255,.15)"; rr(32, 102, 258, 10, 5); ctx.fill(); ctx.fillStyle = "#7df9ff"; rr(32, 102, Math.max(10, 258 * lp), 10, 5); ctx.fill();
+      if (freezeT > 0) text(`❄️ ${freezeT.toFixed(1)}s`, 30, 130, 24, "#8be9ff", "left");
+      if (doubleT > 0) text(`⭐ x2  ${doubleT.toFixed(1)}s`, 30, freezeT > 0 ? 165 : 130, 24, "#ffe45c", "left");
+      const maxL = diff.lives + 2; let hearts = "";
+      if (mode === "classic") for (let i = 0; i < Math.max(diff.lives, lives); i++) hearts += i < lives ? "❤️" : "🖤";
+      ctx.font = `32px ${EMOJI_FONT}`; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillStyle = "#fff";
+      panel(W - 330, 14, 314, 88);
+      if (mode === "classic") ctx.fillText(hearts, W - 30, 44); else text(`⏱ ${Math.ceil(timeLeft)}s`, W - 30, 44, 40, timeLeft < 10 ? "#ff5c5c" : "#fff", "right");
+      text(`Best ${best}`, W - 30, 86, 22, "#ccc", "right");
+      if (frenzyT > 0) text(`🔥 FRENZY ${frenzyT.toFixed(1)}s`, W / 2, H - 40, 34, "#ff8a3d");
+    } else if (state === "ready") {
+      ctx.save(); ctx.translate(W / 2, 175); const pz = 1 + Math.sin(now / 500) * 0.03; ctx.scale(pz, pz); text("FRUIT SLICER ULTRA", 0, 0, 70, `hsl(${(now / 20) % 360} 90% 65%)`); ctx.restore();
+      text("Slice the watermelon to start", W / 2, 245, 30);
+      text(mode === "time" ? "TIME ATTACK · 60 seconds · bombs cost 5s" : "CLASSIC · don't miss fruit · avoid bombs", W / 2, 292, 24, "#ddd");
+      if (best) text(`Best ${best}`, W / 2, H - 110, 28, "#7df9ff");
+    } else {
+      text(mode === "time" && timeLeft <= 0 ? "TIME'S UP!" : "GAME OVER", W / 2, 160, 76, "#ff5c5c");
+      text(`Score ${score}   Best ${best}`, W / 2, 235, 36);
+      text("Slice the watermelon to play again", W / 2, H - 80, 30, "#ffe45c");
+    }
+
+    if (usingCamera) {
+      const ok = now - handSeenAt < 400;
+      text(ok ? "● Hand detected" : "○ No hand detected", 30, H - 30, 22, ok ? "#6dff8b" : "#ff7b7b", "left");
+      if (!ok && now - handSeenAt > 2500 && !paused) text("Move your hand into view, face a light and keep it 50 to 80 cm away", W / 2, H - 80, 24, "#ffe45c");
+    }
+    if (paused) {
+      ctx.fillStyle = "rgba(10,8,20,.55)"; ctx.fillRect(0, 0, W, H);
+      text("PAUSED", W / 2, H / 2 - 10, 80, "#fff");
+      text("Hold the ▶ button, press P, or use Resume", W / 2, H / 2 + 60, 26, "#ddd");
+      drawButtons();
+    }
+    if (redFlash > 0) { ctx.fillStyle = `rgba(255,0,0,${redFlash * 0.25})`; ctx.fillRect(0, 0, W, H); }
+    if (bombFlash > 0) { ctx.fillStyle = `rgba(255,255,255,${bombFlash * 0.8})`; ctx.fillRect(0, 0, W, H); }
+    ctx.restore();
+  }
+
+  let last = performance.now(), running = false;
+  function frame(ts) {
+    const dt = Math.min((ts - last) / 1000, 0.05); last = ts;
+    updateDwell(ts); update(dt); draw();
+    requestAnimationFrame(frame);
+  }
+  function runLoop() { if (!running) { running = true; last = performance.now(); requestAnimationFrame(frame); } }
+
+  // ---------------- hand input ----------------
+  function toScreen(nx, ny) {
+    const vw = video.videoWidth || 640, vh = video.videoHeight || 360;
+    const sc = Math.max(W / vw, H / vh), dw = vw * sc, dh = vh * sc;
+    return { x: W - ((W - dw) / 2 + nx * dw), y: (H - dh) / 2 + ny * dh };
+  }
+  function pointerOf(lm) {
+    if (pointerMode === "palm") {
+      const ids = [0, 5, 9, 13, 17];
+      const x = ids.reduce((s, i) => s + lm[i].x, 0) / ids.length, y = ids.reduce((s, i) => s + lm[i].y, 0) / ids.length;
+      return toScreen(x, y);
+    }
+    return toScreen(lm[8].x, lm[8].y);
+  }
+  function movePointer(h, rx, ry, now) {
+    let nx = rx, ny = ry;
+    if (h.has) {
+      const d = Math.hypot(rx - h.x, ry - h.y);
+      const a = Math.min(0.95, 0.5 + d / 80);   // slow = smooth, fast = follow immediately
+      nx = h.x + (rx - h.x) * a; ny = h.y + (ry - h.y) * a;
+      const dd = Math.hypot(nx - h.x, ny - h.y);
+      if (dd > 6 && dd < 450) segQueue.push({ x1: h.x, y1: h.y, x2: nx, y2: ny, sp: dd / (Math.max(1, now - h.seen) / 1000) });
+      if (dd >= 450) h.trail = [];
+    }
+    h.x = nx; h.y = ny; h.has = true; h.seen = now;
+    h.trail.push({ x: nx, y: ny, t: now });
+  }
+  function onResults(res) {
+    const now = performance.now();
+    const lms = res.multiHandLandmarks || [], hd = res.multiHandedness || [];
+    const used = new Set(); skeletons = [];
+    for (let i = 0; i < lms.length; i++) {
+      const label = hd[i] && (hd[i].label || (hd[i].classification && hd[i].classification[0].label));
+      let slot = label === "Left" ? 0 : 1;
+      if (used.has(slot)) slot = 1 - slot;
+      used.add(slot);
+      const p = pointerOf(lms[i]);
+      movePointer(hands[slot], p.x, p.y, now);
+      skeletons.push(lms[i].map(q => toScreen(q.x, q.y)));
+    }
+    if (lms.length) { handSeenAt = now; skelAt = now; }
+    for (let s = 0; s < 2; s++) if (!used.has(s) && hands[s].has && now - hands[s].seen > 250) hands[s].has = false;
+  }
+
+  // ---------------- mouse / touch ----------------
+  let pointerDown = false;
+  function toCanvas(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) }; }
+  cv.addEventListener("pointerdown", e => {
+    pointerDown = true; const p = toCanvas(e);
+    for (const b of BTNS) if (Math.hypot(p.x - b.x, p.y - b.y) < BR + 6) { b.act(); pointerDown = false; return; }
+    hands[2].has = false; movePointer(hands[2], p.x, p.y, performance.now());
+  });
+  cv.addEventListener("pointermove", e => { if (pointerDown) { const p = toCanvas(e); movePointer(hands[2], p.x, p.y, performance.now()); } });
+  window.addEventListener("pointerup", () => { pointerDown = false; hands[2].has = false; });
+
+  // ---------------- camera + MediaPipe ----------------
+  const overlay = $("overlay"), err = $("err");
+  $("mouse").onclick = () => { overlay.style.display = "none"; runLoop(); startMusic(); };
+  $("start").onclick = async () => {
+    err.textContent = ""; startMusic();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 }, facingMode: "user" }
+      });
+      video.srcObject = stream; await video.play();
+      handsModel = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}` });
+      handsModel.setOptions({ maxNumHands: 2, modelComplexity: +$("qual").value, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+      handsModel.onResults(onResults);
+      usingCamera = true; overlay.style.display = "none"; runLoop();
+      let busy = false;
+      const pump = async () => {
+        if (!busy && video.readyState >= 2) {
+          busy = true;
+          try { await handsModel.send({ image: video }); } catch (e) {}
+          busy = false;
+        }
+        if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(pump); else requestAnimationFrame(pump);
+      };
+      pump();
+    } catch (e) {
+      err.textContent = "Couldn't start the camera (" + e.message + "). Allow camera access and open this page over https or localhost, or use mouse / touch instead.";
+    }
+  };
+})();
+</script>
+</body>
+</html>
